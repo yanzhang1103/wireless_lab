@@ -1,166 +1,256 @@
+// ESP32-C3 BLE CLIENT — UUID only, robust debug, notify + periodic read fallback
 #include <Arduino.h>
 #include <BLEDevice.h>
+#include <BLEClient.h>
 #include <BLEUtils.h>
 #include <BLEScan.h>
 #include <BLEAdvertisedDevice.h>
-// Client Code
-#include "BLEDevice.h"
-//#include "BLEScan.h"
 
-// TODO: change the service UUID to the one you are using on the server side.
-// The remote service we wish to connect to.
-static BLEUUID serviceUUID("4fafc201-1fb5-459e-8fcc-c5c9c331914b");
-// The characteristic of the remote service we are interested in.
-static BLEUUID    charUUID("beb5483e-36e1-4688-b7f5-ea07361b26a8");
+#define SERVICE_UUID        "e2dcd684-1331-4ce0-95f0-1867775f7c69"
+#define CHARACTERISTIC_UUID "fb944f86-7227-4a53-9174-40bf46adf7db"
 
-static boolean doConnect = false;
-static boolean connected = false;
-static boolean doScan = false;
-static BLERemoteCharacteristic* pRemoteCharacteristic;
-static BLEAdvertisedDevice* myDevice;
+static const uint32_t SERIAL_BAUD = 9600;
 
-// TODO: define new global variables for data collection
+static BLEScan* pScan = nullptr;
+static BLEClient* pClient = nullptr;
+static BLEAdvertisedDevice* target = nullptr;
+static BLERemoteCharacteristic* pRemoteChar = nullptr;
 
-// TODO: define a new function for data aggregation
+static bool connected = false;
+static bool hasTarget = false;
 
-static void notifyCallback(
-  BLERemoteCharacteristic* pBLERemoteCharacteristic,
-  uint8_t* pData,
-  size_t length,
-  bool isNotify) {
-    // TODO: add codes to handle the data received from the server, and call the data aggregation function to process the data
+static uint32_t lastHeartbeatMs = 0;
+static uint32_t lastReadMs = 0;
 
-    // TODO: change the following code to customize your own data format for printing
-    Serial.print("Notify callback for characteristic ");
-    Serial.print(pBLERemoteCharacteristic->getUUID().toString().c_str());
-    Serial.print(" of data length ");
-    Serial.println(length);
-    Serial.print("data: ");
-    Serial.write(pData, length);
-    Serial.println();
+static float currentDistance = 0.0f;
+static float maxDistance = 0.0f;
+static float minDistance = 999.0f;
+static uint32_t dataCount = 0;
+
+static void printBytes(const uint8_t* p, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    Serial.printf("%02X ", p[i]);
+  }
+  Serial.println();
 }
 
-class MyClientCallback : public BLEClientCallbacks {
-  void onConnect(BLEClient* pclient) {
+static void notifyCallback(
+  BLERemoteCharacteristic* /*ch*/,
+  uint8_t* pData,
+  size_t length,
+  bool /*isNotify*/) {
+
+  Serial.println("========== NOTIFY ==========");
+  Serial.print("len="); Serial.println((int)length);
+  Serial.print("raw="); printBytes(pData, length);
+
+  if (length == 4) {
+    memcpy(&currentDistance, pData, 4);
+    dataCount++;
+
+    if (dataCount == 1) {
+      maxDistance = currentDistance;
+      minDistance = currentDistance;
+    } else {
+      if (currentDistance > maxDistance) maxDistance = currentDistance;
+      if (currentDistance < minDistance) minDistance = currentDistance;
+    }
+
+    Serial.print("Data #"); Serial.println(dataCount);
+    Serial.print("Current: "); Serial.print(currentDistance, 2); Serial.println(" cm");
+    Serial.print("Max:     "); Serial.print(maxDistance, 2);     Serial.println(" cm");
+    Serial.print("Min:     "); Serial.print(minDistance, 2);     Serial.println(" cm");
+  } else {
+    Serial.println("NOTE: notify payload is not 4 bytes float.");
   }
 
-  void onDisconnect(BLEClient* pclient) {
+  Serial.println("============================");
+  Serial.println();
+}
+
+class MyClientCallbacks : public BLEClientCallbacks {
+  void onConnect(BLEClient* /*client*/) override {
+    Serial.println("[CB] onConnect()");
+  }
+  void onDisconnect(BLEClient* /*client*/) override {
+    Serial.println("[CB] onDisconnect()");
     connected = false;
-    Serial.println("onDisconnect");
+    pRemoteChar = nullptr;
+    hasTarget = false;
+    if (target) { delete target; target = nullptr; }
   }
 };
 
-bool connectToServer() {
-    Serial.print("Forming a connection to ");
-    Serial.println(myDevice->getAddress().toString().c_str());
+class MyScanCallbacks : public BLEAdvertisedDeviceCallbacks {
+  void onResult(BLEAdvertisedDevice adv) override {
+    // 不刷屏：只打印少量信息（你想看全量可取消注释）
+    // Serial.print("Found: "); Serial.println(adv.toString().c_str());
 
-    BLEClient*  pClient  = BLEDevice::createClient();
-    Serial.println(" - Created client");
-
-    pClient->setClientCallbacks(new MyClientCallback());
-
-    // Connect to the remove BLE Server.
-    pClient->connect(myDevice);  // if you pass BLEAdvertisedDevice instead of address, it will be recognized type of peer device address (public or private)
-    Serial.println(" - Connected to server");
-    pClient->setMTU(517); //set client to request maximum MTU from server (default is 23 otherwise)
-
-    // Obtain a reference to the service we are after in the remote BLE server.
-    BLERemoteService* pRemoteService = pClient->getService(serviceUUID);
-    if (pRemoteService == nullptr) {
-      Serial.print("Failed to find our service UUID: ");
-      Serial.println(serviceUUID.toString().c_str());
-      pClient->disconnect();
-      return false;
-    }
-    Serial.println(" - Found our service");
-
-    // Obtain a reference to the characteristic in the service of the remote BLE server.
-    pRemoteCharacteristic = pRemoteService->getCharacteristic(charUUID);
-    if (pRemoteCharacteristic == nullptr) {
-      Serial.print("Failed to find our characteristic UUID: ");
-      Serial.println(charUUID.toString().c_str());
-      pClient->disconnect();
-      return false;
-    }
-    Serial.println(" - Found our characteristic");
-
-    // Read the value of the characteristic.
-    if(pRemoteCharacteristic->canRead()) {
-      std::string value = pRemoteCharacteristic->readValue();
-      Serial.print("The characteristic value was: ");
-      Serial.println(value.c_str());
-    }
-
-    if(pRemoteCharacteristic->canNotify())
-      pRemoteCharacteristic->registerForNotify(notifyCallback);
-
-    connected = true;
-    return true;
-}
-/**
- * Scan for BLE servers and find the first one that advertises the service we are looking for.
- */
-class MyAdvertisedDeviceCallbacks: public BLEAdvertisedDeviceCallbacks {
-  /**
-   * Called for each advertising BLE server.
-   */
-  void onResult(BLEAdvertisedDevice advertisedDevice) {
-    Serial.print("BLE Advertised Device found: ");
-    Serial.println(advertisedDevice.toString().c_str());
-
-    // We have found a device, let us now see if it contains the service we are looking for.
-    if (advertisedDevice.haveServiceUUID() && advertisedDevice.isAdvertisingService(serviceUUID)) {
+    // 关键：不要用 haveServiceUUID() 当门槛，直接用 isAdvertisingService 判定
+    if (!hasTarget && adv.isAdvertisingService(BLEUUID(SERVICE_UUID))) {
+      Serial.println(">>> FOUND target advertising SERVICE_UUID <<<");
+      Serial.print("Target: ");
+      Serial.println(adv.toString().c_str());
 
       BLEDevice::getScan()->stop();
-      myDevice = new BLEAdvertisedDevice(advertisedDevice);
-      doConnect = true;
-      doScan = true;
 
-    } // Found our server
-  } // onResult
-}; // MyAdvertisedDeviceCallbacks
+      if (target) { delete target; target = nullptr; }
+      target = new BLEAdvertisedDevice(adv);
+      hasTarget = true;
+    }
+  }
+};
+
+static bool connectSubscribe() {
+  if (!target) return false;
+
+  Serial.print("[connect] addr=");
+  Serial.println(target->getAddress().toString().c_str());
+
+  if (pClient) {
+    if (pClient->isConnected()) pClient->disconnect();
+    delete pClient;
+    pClient = nullptr;
+  }
+
+  pClient = BLEDevice::createClient();
+  pClient->setClientCallbacks(new MyClientCallbacks());
+
+  Serial.println("[connect] connecting...");
+  if (!pClient->connect(target)) {
+    Serial.println("[connect] FAILED");
+    return false;
+  }
+  Serial.println("[connect] OK");
+
+  BLERemoteService* svc = pClient->getService(BLEUUID(SERVICE_UUID));
+  if (!svc) {
+    Serial.println("[connect] service NOT found");
+    return false;
+  }
+  Serial.println("[connect] service found");
+
+  pRemoteChar = svc->getCharacteristic(BLEUUID(CHARACTERISTIC_UUID));
+  if (!pRemoteChar) {
+    Serial.println("[connect] characteristic NOT found");
+    return false;
+  }
+  Serial.println("[connect] characteristic found");
+
+  // Subscribe notify
+  if (pRemoteChar->canNotify()) {
+    Serial.println("[notify] register callback");
+    pRemoteChar->registerForNotify(notifyCallback);
+
+    // Enable CCCD
+    Serial.println("[notify] enable CCCD 0x2902");
+    BLERemoteDescriptor* d2902 = pRemoteChar->getDescriptor(BLEUUID((uint16_t)0x2902));
+    if (!d2902) {
+      Serial.println("[notify] WARNING: 0x2902 not found (notify may fail)");
+    } else {
+      uint8_t on[2] = {0x01, 0x00};
+      d2902->writeValue(on, 2, true);
+      Serial.println("[notify] CCCD written (01 00)");
+    }
+  } else {
+    Serial.println("[notify] WARNING: canNotify()==false");
+  }
+
+  connected = true;
+  Serial.println("=== CONNECTED. waiting notify / read fallback ===");
+  return true;
+}
+
+static void scanWindow(uint32_t seconds) {
+  if (!pScan) return;
+  Serial.print("[scan] scanning "); Serial.print(seconds); Serial.println("s...");
+  pScan->start(seconds, false);   // 阻塞式扫描窗口
+  pScan->clearResults();
+}
 
 void setup() {
-  Serial.begin(115200);
-  Serial.println("Starting Arduino BLE Client application...");
-  BLEDevice::init("");
+  Serial.begin(SERIAL_BAUD);
+  delay(1200);
 
-  // Retrieve a Scanner and set the callback we want to use to be informed when we
-  // have detected a new device.  Specify that we want active scanning and start the
-  // scan to run for 5 seconds.
-  BLEScan* pBLEScan = BLEDevice::getScan();
-  pBLEScan->setAdvertisedDeviceCallbacks(new MyAdvertisedDeviceCallbacks());
-  pBLEScan->setInterval(1349);
-  pBLEScan->setWindow(449);
-  pBLEScan->setActiveScan(true);
-  pBLEScan->start(5, false);
-} // End of setup.
+  Serial.println();
+  Serial.println("========================================");
+  Serial.println("ESP32C3 BLE CLIENT (UUID-only, robust)");
+  Serial.print("BAUD="); Serial.println(SERIAL_BAUD);
+  Serial.println("If you see NO heartbeat, you are NOT monitoring the client board/port.");
+  Serial.println("========================================");
+  Serial.println();
 
-// This is the Arduino main loop function.
+  BLEDevice::init("DistanceClient");
+  BLEDevice::setPower(ESP_PWR_LVL_P9);
+
+  pScan = BLEDevice::getScan();
+  pScan->setAdvertisedDeviceCallbacks(new MyScanCallbacks(), true);
+  pScan->setActiveScan(true);
+  pScan->setInterval(1349);
+  pScan->setWindow(449);
+
+  lastHeartbeatMs = millis();
+  lastReadMs = millis();
+}
+
 void loop() {
-  // If the flag "doConnect" is true then we have scanned for and found the desired
-  // BLE Server with which we wish to connect.  Now we connect to it.  Once we are
-  // connected we set the connected flag to be true.
-  if (doConnect == true) {
-    if (connectToServer()) {
-      Serial.println("We are now connected to the BLE Server.");
-    } else {
-      Serial.println("We have failed to connect to the server; there is nothin more we will do.");
+  // 1) Heartbeat — 你必须每秒看到它
+  delay(2000);
+  Serial.println("1");
+  if (millis() - lastHeartbeatMs >= 1000) {
+    lastHeartbeatMs = millis();
+    Serial.print("[HB] connected="); Serial.print(connected ? 1 : 0);
+    Serial.print(" hasTarget="); Serial.print(hasTarget ? 1 : 0);
+    Serial.print(" clientLink="); Serial.println(pClient && pClient->isConnected() ? "YES" : "NO");
+  }
+
+  // 2) 如果断线了，清状态重新扫
+  if (connected && (!pClient || !pClient->isConnected())) {
+    Serial.println("[state] link lost -> reset");
+    connected = false;
+    pRemoteChar = nullptr;
+    hasTarget = false;
+    if (target) { delete target; target = nullptr; }
+  }
+
+  // 3) 未连接：用短窗口扫描 + 发现就连
+  if (!connected) {
+    if (!hasTarget) {
+      scanWindow(3);
     }
-    doConnect = false;
+    if (hasTarget) {
+      Serial.println("[state] target found -> connect");
+      if (!connectSubscribe()) {
+        Serial.println("[state] connect failed -> retry scan");
+        connected = false;
+        pRemoteChar = nullptr;
+        hasTarget = false;
+        if (target) { delete target; target = nullptr; }
+      }
+    }
+    delay(50);
+    return;
   }
- 
-  // If we are connected to a peer BLE Server, update the characteristic each time we are reached
-  // with the current time since boot.
-  if (connected) {
-    String newValue = "Time since boot: " + String(millis()/1000);
-    Serial.println("Setting new characteristic value to \"" + newValue  + "\"");
 
-    // Set the characteristic's value to be the array of bytes that is actually a string.
-    pRemoteCharacteristic->writeValue(newValue.c_str(), newValue.length());
-  }else if(doScan){
-    BLEDevice::getScan()->start(0);  // this is just example to start scan after disconnect, most likely there is better way to do it in arduino
+  // 4) 已连接：每秒 read 一次 characteristic（兜底，证明 server 侧 setValue 生效）
+  if (pRemoteChar && (millis() - lastReadMs >= 1000)) {
+    lastReadMs = millis();
+
+    if (pRemoteChar->canRead()) {
+      std::string v = pRemoteChar->readValue();
+      Serial.print("[read] len="); Serial.println((int)v.length());
+      if (v.length() > 0) {
+        Serial.print("[read] raw="); printBytes((const uint8_t*)v.data(), v.length());
+      }
+      if (v.length() == 4) {
+        float f = 0.0f;
+        memcpy(&f, v.data(), 4);
+        Serial.print("[read] float="); Serial.print(f, 2); Serial.println(" cm");
+      }
+    } else {
+      Serial.println("[read] canRead()==false");
+    }
   }
 
-  delay(1000); // Delay a second between loops.
-} // End of loop
+  delay(50);
+}
